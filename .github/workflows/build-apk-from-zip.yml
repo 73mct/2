@@ -1,0 +1,147 @@
+name: Build APK from ZIP (XAU Replay Pro)
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: "Path of the app ZIP in the repository"
+        required: false
+        default: "xau-replay-mobile-redesign.zip"
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      APP_ZIP: ${{ github.event.inputs.zip_path || 'xau-replay-mobile-redesign.zip' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Unzip the app archive
+        shell: bash
+        run: |
+          set -e
+          if [ ! -f "$APP_ZIP" ]; then
+            echo "ERROR: ZIP file '$APP_ZIP' was not found in the repository root."
+            echo "Found these files:"
+            ls -la
+            exit 1
+          fi
+          rm -rf app
+          mkdir -p app
+          unzip -q "$APP_ZIP" -d app
+
+          # If the ZIP wraps everything in one top-level folder, move it up.
+          if [ ! -f app/package.json ]; then
+            INNER=$(find app -maxdepth 2 -name package.json | head -n 1 || true)
+            if [ -n "$INNER" ]; then
+              INNER_DIR=$(dirname "$INNER")
+              if [ "$INNER_DIR" != "app" ]; then
+                echo "Moving files from $INNER_DIR to app/"
+                shopt -s dotglob
+                mv "$INNER_DIR"/* app/
+                shopt -u dotglob
+              fi
+            fi
+          fi
+
+          if [ ! -f app/package.json ] || [ ! -d app/src-tauri ]; then
+            echo "ERROR: The ZIP does not look like the mobile app (package.json / src-tauri missing)."
+            ls -la app
+            exit 1
+          fi
+          echo "Unzipped app contents:"
+          ls -la app
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Setup Rust & Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Configure Android SDK & NDK paths
+        shell: bash
+        run: |
+          echo "ANDROID_HOME=${ANDROID_HOME:-/usr/local/lib/android/sdk}" >> $GITHUB_ENV
+          SDK_DIR="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          NDK_VER=$(ls "$SDK_DIR/ndk" | sort -V | tail -n 1)
+          echo "NDK_HOME=$SDK_DIR/ndk/$NDK_VER" >> $GITHUB_ENV
+          BUILD_TOOLS_VER=$(ls "$SDK_DIR/build-tools" | sort -V | tail -n 1)
+          echo "$SDK_DIR/build-tools/$BUILD_TOOLS_VER" >> $GITHUB_PATH
+
+      - name: Rust Cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "app/src-tauri -> target"
+
+      - name: Install frontend dependencies
+        working-directory: app
+        shell: bash
+        run: |
+          set -e
+          if [ -f package-lock.json ]; then
+            npm ci --no-audit --no-fund
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Build frontend (check)
+        working-directory: app
+        run: npm run build
+
+      - name: Initialize Tauri Android project
+        working-directory: app
+        run: npx tauri android init --ci
+
+      - name: Build Release APK (arm64-v8a)
+        working-directory: app
+        run: npx tauri android build --apk --target aarch64
+
+      - name: Sign Release APK for direct Android install
+        working-directory: app
+        shell: bash
+        run: |
+          APK_PATH=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          if [ -z "$APK_PATH" ]; then
+            echo "ERROR: No APK produced"
+            exit 1
+          fi
+          keytool -genkeypair -v \
+            -keystore release.keystore \
+            -alias xaureplay \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass xaureplay123 -keypass xaureplay123 \
+            -dname "CN=XAUReplay, OU=Mobile, O=XAUReplay, L=Local, S=Local, C=DZ"
+
+          BUILD_TOOLS_DIR="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
+          "$BUILD_TOOLS_DIR/zipalign" -f -v 4 "$APK_PATH" XAU-Replay-aligned.apk
+          "$BUILD_TOOLS_DIR/apksigner" sign \
+            --ks release.keystore \
+            --ks-key-alias xaureplay \
+            --ks-pass pass:xaureplay123 \
+            --key-pass pass:xaureplay123 \
+            --out XAU-Replay-Pro-arm64.apk \
+            XAU-Replay-aligned.apk
+
+          "$BUILD_TOOLS_DIR/apksigner" verify --verbose XAU-Replay-Pro-arm64.apk
+
+      - name: Upload Signed Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: XAU-Replay-Pro-APK
+          path: app/XAU-Replay-Pro-arm64.apk
+          retention-days: 30
